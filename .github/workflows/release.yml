@@ -1,0 +1,266 @@
+# Builds the Windows app and installer on a version tag, signs both through
+# SignPath Foundation, and publishes them as a GitHub release.
+#
+# Signing is optional so the workflow still works before SignPath access is
+# granted: it runs whenever the repository variable SIGNPATH_ORGANIZATION_ID is
+# set. The matching secret is SIGNPATH_API_TOKEN. Without them the release is
+# published unsigned and the notes say so.
+#
+# SignPath setup this file expects:
+#   project slug                sonora
+#   signing policy slug         release-signing
+#   artifact configuration      sonora-exe        (the raw Sonora.exe)
+#   artifact configuration      sonora-installer  (SonoraSetup-<version>.exe)
+#
+# Each signing request is approved manually in SignPath, so the job waits for
+# the approver twice: once for the app, once for the installer.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build and publish, for example v2.2.0"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  PYTHON_VERSION: "3.11"
+  SIGNPATH_PROJECT_SLUG: "sonora"
+  SIGNPATH_POLICY_SLUG: "release-signing"
+  SIGNPATH_EXE_CONFIG: "sonora-exe"
+  SIGNPATH_INSTALLER_CONFIG: "sonora-installer"
+
+jobs:
+  release:
+    name: Build, sign, publish
+    runs-on: windows-latest
+    timeout-minutes: 240
+
+    steps:
+      - name: Check out the tagged commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Resolve the version
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag }}"
+          if (-not $tag) { $tag = $env:GITHUB_REF_NAME }
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+)$') {
+            throw "Tag '$tag' is not shaped like v<major>.<minor>.<patch>."
+          }
+          $version = $Matches[1]
+
+          $pattern = 'APP_VERSION\s*=\s*"([^"]+)"'
+          $source = (Select-String -Path 'sonora/core/paths.py' -Pattern $pattern).Matches[0].Groups[1].Value
+          if ($source -ne $version) {
+            throw "Tag $tag does not match APP_VERSION '$source' in sonora/core/paths.py. Bump the version before tagging."
+          }
+
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, "VERSION=$version`n")
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, "TAG=$tag`n")
+          Write-Output "Building Sonora $version from $tag."
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Build the application
+        run: python -m PyInstaller --noconfirm --clean sonora.spec
+
+      - name: Smoke test the packaged application
+        shell: pwsh
+        run: |
+          # The app is a GUI binary, so wait on the process instead of relying on
+          # the shell to block until it exits.
+          $process = Start-Process -FilePath "dist\Sonora.exe" -ArgumentList "--self-test" -Wait -PassThru
+          if ($process.ExitCode -ne 0) {
+            throw "The packaged application failed its self test with exit code $($process.ExitCode)."
+          }
+          Write-Output "Self test passed."
+
+      - name: Upload the unsigned application
+        id: unsigned-exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: sonora-unsigned-exe
+          path: dist/Sonora.exe
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Sign the application
+        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ env.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ env.SIGNPATH_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ env.SIGNPATH_EXE_CONFIG }}
+          github-artifact-id: ${{ steps.unsigned-exe.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: signed/app
+
+      - name: Use the signed application
+        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        shell: pwsh
+        run: |
+          $signed = "signed/app/Sonora.exe"
+          if (-not (Test-Path $signed)) { throw "SignPath did not return $signed." }
+          Copy-Item $signed "dist/Sonora.exe" -Force
+
+          $signature = Get-AuthenticodeSignature "dist/Sonora.exe"
+          $signature | Format-List Status, StatusMessage, SignerCertificate
+          if ($signature.Status -ne 'Valid') { throw "The signed application did not verify." }
+          if (-not $signature.TimeStamperCertificate) { throw "The application signature is not timestamped." }
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+          )
+          $iscc = Get-ChildItem $candidates -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup --yes --no-progress
+            $iscc = Get-ChildItem $candidates -ErrorAction SilentlyContinue | Select-Object -First 1
+          }
+          if (-not $iscc) { throw "Inno Setup is not available on this runner." }
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, "ISCC=$($iscc.FullName)`n")
+
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          & $env:ISCC installer\sonora.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed." }
+
+          $setup = "dist/SonoraSetup-$env:VERSION.exe"
+          if (-not (Test-Path $setup)) { throw "The installer was not created." }
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, "SETUP=$setup`n")
+
+      - name: Upload the unsigned installer
+        id: unsigned-installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: sonora-unsigned-installer
+          path: dist/SonoraSetup-*.exe
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Sign the installer
+        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ env.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ env.SIGNPATH_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ env.SIGNPATH_INSTALLER_CONFIG }}
+          github-artifact-id: ${{ steps.unsigned-installer.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: signed/setup
+
+      - name: Verify the release files
+        shell: pwsh
+        env:
+          SIGNED: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        run: |
+          if ($env:SIGNED -eq 'true') {
+            $signed = "signed/setup/SonoraSetup-$env:VERSION.exe"
+            if (-not (Test-Path $signed)) { throw "SignPath did not return $signed." }
+            Copy-Item $signed $env:SETUP -Force
+
+            foreach ($file in @("dist/Sonora.exe", $env:SETUP)) {
+              $signature = Get-AuthenticodeSignature $file
+              if ($signature.Status -ne 'Valid') { throw "$file did not verify." }
+              if (-not $signature.TimeStamperCertificate) { throw "$file is not timestamped." }
+              Write-Output "$file signed by $($signature.SignerCertificate.Subject)"
+            }
+          } else {
+            Write-Output "SignPath is not configured; publishing unsigned files."
+          }
+
+          $hash = (Get-FileHash $env:SETUP -Algorithm SHA256).Hash.ToLower()
+          "$hash  SonoraSetup-$env:VERSION.exe" | Set-Content dist/SHA256SUMS.txt -Encoding ascii
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, "SETUP_HASH=$hash`n")
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: Write release notes
+        shell: pwsh
+        env:
+          SIGNED: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        run: |
+          $lines = @(
+            "Sonora $env:VERSION for Windows 10 and newer.",
+            "",
+            "Download ``SonoraSetup-$env:VERSION.exe`` and run it. It installs for the",
+            "current user only, so no administrator prompt appears. The installer",
+            "replaces any earlier version and keeps your settings and library.",
+            "",
+            "### Signature",
+            ""
+          )
+          if ($env:SIGNED -eq 'true') {
+            $lines += @(
+              "The application and the installer are Authenticode signed and timestamped.",
+              "",
+              "Free code signing provided by [SignPath.io](https://signpath.io/), certificate",
+              "by [SignPath Foundation](https://signpath.org/)."
+            )
+          } else {
+            $lines += @(
+              "This build is **not signed yet**. Windows SmartScreen may ask once: choose",
+              "**More info**, then **Run anyway**."
+            )
+          }
+          $lines += @(
+            "",
+            "### Verify",
+            "",
+            "``````powershell",
+            "Get-FileHash .\SonoraSetup-$env:VERSION.exe -Algorithm SHA256",
+            "Get-AuthenticodeSignature .\SonoraSetup-$env:VERSION.exe | Format-List Status",
+            "``````",
+            "",
+            "SHA-256: ``$env:SETUP_HASH``",
+            "",
+            "The signing policy is documented in [docs/code-signing-policy.md](https://github.com/nasrrrrrr/sonora/blob/main/docs/code-signing-policy.md)."
+          )
+          $lines | Set-Content release-notes.md -Encoding utf8
+
+      - name: Publish the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $existing = gh release view $env:TAG --json tagName 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:TAG $env:SETUP dist/SHA256SUMS.txt --clobber
+            gh release edit $env:TAG --title "Sonora $env:VERSION" --notes-file release-notes.md
+          } else {
+            gh release create $env:TAG $env:SETUP dist/SHA256SUMS.txt `
+              --title "Sonora $env:VERSION" `
+              --notes-file release-notes.md `
+              --latest
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Publishing the release failed." }

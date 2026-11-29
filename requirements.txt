@@ -1,0 +1,4 @@
+PyQt5==5.15.11
+mutagen==1.48.1
+yt-dlp>=2025.1.1
+pyinstaller==6.12.0
