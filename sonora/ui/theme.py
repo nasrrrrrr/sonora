@@ -57,6 +57,11 @@ QFrame#WarnCard {
     border: 1px solid $border;
     border-radius: 10px;
 }
+QFrame#UpdateCard {
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid #343434;
+    border-radius: 10px;
+}
 QFrame#Toast {
     background: #161616;
     border: 1px solid #2B2B2B;

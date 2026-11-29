@@ -89,6 +89,8 @@ class ConvertPage(QWidget):
         root.addLayout(self._build_header())
         self.warn = self._build_ffmpeg_banner()
         root.addWidget(self.warn)
+        self.update_banner = self._build_update_banner()
+        root.addWidget(self.update_banner)
         root.addWidget(self._build_input())
         self.preview = self._build_preview()
         root.addWidget(self.preview)
@@ -150,6 +152,48 @@ class ConvertPage(QWidget):
         layout.addWidget(locate)
         banner.hide()
         return banner
+
+    def _build_update_banner(self) -> QFrame:
+        banner = QFrame()
+        banner.setObjectName("UpdateCard")
+        layout = QHBoxLayout(banner)
+        layout.setContentsMargins(14, 10, 8, 10)
+        layout.setSpacing(10)
+
+        glyph = QLabel()
+        glyph.setPixmap(icons.pixmap("download", COLORS["accent"], 16))
+        self.update_text = QLabel("")
+        self.update_text.setObjectName("Muted")
+
+        self.update_btn = QPushButton("Get update")
+        self.update_btn.setObjectName("PrimarySmall")
+        self.update_btn.setCursor(Qt.PointingHandCursor)
+        self.update_btn.clicked.connect(self._open_update)
+
+        dismiss = icon_button("close", COLORS["muted"], 14, 28, "Dismiss")
+        dismiss.clicked.connect(self.dismiss_update)
+
+        layout.addWidget(glyph)
+        layout.addWidget(self.update_text, 1)
+        layout.addWidget(self.update_btn, 0, Qt.AlignVCenter)
+        layout.addWidget(dismiss, 0, Qt.AlignVCenter)
+        banner.hide()
+        return banner
+
+    # -- update banner -----------------------------------------------------
+    def offer_update(self, release: updater.Release) -> None:
+        """Surface a new release above the input, until the user dismisses it."""
+        self.update_text.setText(
+            f"Sonora {release.version} is available. You have {APP_VERSION}."
+        )
+        self.update_banner.show()
+
+    def dismiss_update(self) -> None:
+        self.update_banner.hide()
+
+    def _open_update(self) -> None:
+        self.win.set_page(3)
+        self.win.settings_page.start_update()
 
     def _build_input(self) -> Card:
         card = Card()
@@ -1285,6 +1329,7 @@ class SettingsPage(QWidget):
         size = f" ({fmt_size(release.size)})" if release.size else ""
         self.update_status.setText(f"Sonora {release.version} is available{size}.")
         self._set_update_button(f"Update to {release.version}", "PrimarySmall")
+        self.win.convert_page.offer_update(release)
         self.win.show_toast(f"Sonora {release.version} is available", "info")
 
     def _on_update_failed(self, message: str) -> None:
@@ -1297,6 +1342,13 @@ class SettingsPage(QWidget):
             self.win.show_toast(message, "error")
         else:
             self.update_status.setText("Updates haven't been checked yet.")
+
+    def start_update(self) -> None:
+        """Used by the Convert page banner to jump straight into the download."""
+        if self._release is None:
+            self.check_for_updates(manual=True)
+            return
+        self._download_update()
 
     def _download_update(self) -> None:
         if self._release is None or self._downloader is not None:
